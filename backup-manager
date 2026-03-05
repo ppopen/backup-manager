@@ -115,10 +115,22 @@ cmd_create() {
         return 1
     fi
     
+    # Validate backup name - alphanumeric and hyphens only
+    if ! echo "$name" | grep -qE '^[a-zA-Z0-9_-]+$'; then
+        print_status "$RED" "Invalid backup name. Use only alphanumeric, underscore, or hyphen."
+        return 1
+    fi
+    
     init_config
     
-    # Resolve source path
-    source=$(eval echo "$source" 2>/dev/null || echo "$source")
+    # Resolve source path safely (no eval)
+    source_real="$(cd "$source" 2>/dev/null && pwd)" && source="$source_real" || source="$(echo "$source" | sed 's|~|"'"$HOME"'|g' | sed 's/\/$//')"
+    
+    # Validate paths - prevent path traversal
+    if [[ "$source" == *".."* ]] || [[ "$destination" == *".."* ]]; then
+        print_status "$RED" "Error: Path traversal not allowed"
+        return 1
+    fi
     
     # Create destination if it doesn't exist
     mkdir -p "$destination"
@@ -209,6 +221,12 @@ cmd_restore() {
         return 1
     fi
     
+    # Validate paths - prevent path traversal
+    if [[ "$source" == *".."* ]] || [[ "$destination" == *".."* ]]; then
+        print_status "$RED" "Error: Path traversal not allowed"
+        return 1
+    fi
+    
     if [[ ! -d "$source" ]]; then
         print_status "$RED" "Error: Source directory does not exist: $source"
         return 1
@@ -261,6 +279,12 @@ cmd_schedule() {
                 echo "Examples:"
                 echo "  backup-manager schedule add daily-home '0 2 * * *'  # 2 AM daily"
                 echo "  backup-manager schedule add weekly-docs '0 3 * * 0'  # 3 AM Sundays"
+                return 1
+            fi
+            
+            # Validate backup name - alphanumeric and hyphens only
+            if ! echo "$name" | grep -qE '^[a-zA-Z0-9_-]+$'; then
+                print_status "$RED" "Invalid backup name. Use only alphanumeric, underscore, or hyphen."
                 return 1
             fi
             
