@@ -1,0 +1,438 @@
+#!/bin/bash
+#
+# backup-manager - OpenClaw backup management skill
+# Manage local and cloud backups - list, create, status, restore, schedule
+#
+
+set -e
+
+CONFIG_FILE="$HOME/.config/openclaw/backups.json"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Ensure config directory exists
+mkdir -p "$HOME/.config/openclaw"
+
+# Initialize config file if it doesn't exist
+init_config() {
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        cat > "$CONFIG_FILE" << 'EOF'
+{
+  "backups": [],
+  "schedules": [],
+  "cloud": {
+    "rclone": {
+      "enabled": false,
+      "remote": ""
+    }
+  }
+}
+EOF
+    fi
+}
+
+# Print colored output
+print_status() {
+    local color=$1
+    local msg=$2
+    echo -e "${color}${msg}${NC}"
+}
+
+# Check for required tools
+check_tool() {
+    if ! command -v "$1" &> /dev/null; then
+        echo -e "${YELLOW}Warning: $1 not found. Some features may be unavailable.${NC}"
+        return 1
+    fi
+    return 0
+}
+
+# Subcommand: list - List all backups
+cmd_list() {
+    init_config
+    
+    echo -e "${BLUE}=== Backup Manager - List ===${NC}"
+    echo ""
+    
+    # List Time Machine backups if available
+    if check_tool "tmutil"; then
+        echo -e "${GREEN}Time Machine Backups:${NC}"
+        if tmutil listbackups 2>/dev/null | head -10; then
+            echo ""
+        else
+            echo "  No Time Machine backups found"
+            echo ""
+        fi
+    fi
+    
+    # List configured backups from config file
+    echo -e "${GREEN}Configured Backups:${NC}"
+    if [[ -f "$CONFIG_FILE" ]]; then
+        local count=$(jq '.backups | length' "$CONFIG_FILE" 2>/dev/null || echo "0")
+        if [[ "$count" -gt 0 ]]; then
+            jq -r '.backups[] | "  \(.name): \(.source) -> \(.destination) (Last: \(.last_run // "never"))"' "$CONFIG_FILE" 2>/dev/null || echo "  Error reading config"
+        else
+            echo "  No backups configured"
+        fi
+    else
+        echo "  No backups configured"
+    fi
+    echo ""
+    
+    # List rsync snapshots if any exist
+    echo -e "${GREEN}Local Snapshot Locations:${NC}"
+    if [[ -d "/Volumes" ]]; then
+        find /Volumes -maxdepth 2 -name ".snapshot" -type d 2>/dev/null | head -5 | while read -r snap; do
+            echo "  $snap"
+        done
+        if [[ ! -d "/Volumes" ]] || ! find /Volumes -maxdepth 2 -name ".snapshot" -type d 2>/dev/null | grep -q .; then
+            echo "  No rsync snapshots found"
+        fi
+    else
+        echo "  No snapshot volumes mounted"
+    fi
+}
+
+# Subcommand: create - Create a new backup
+cmd_create() {
+    local name="$1"
+    local source="$2"
+    local destination="$3"
+    
+    if [[ -z "$name" || -z "$source" || -z "$destination" ]]; then
+        echo "Usage: backup-manager create <name> <source> <destination>"
+        echo "  Creates a backup from source to destination"
+        echo ""
+        echo "Examples:"
+        echo "  backup-manager create home /Users/pp /Volumes/Backup/home"
+        echo "  backup-manager create documents ~/Documents /Volumes/Backup/docs"
+        return 1
+    fi
+    
+    init_config
+    
+    # Resolve source path
+    source=$(eval echo "$source" 2>/dev/null || echo "$source")
+    
+    # Create destination if it doesn't exist
+    mkdir -p "$destination"
+    
+    # Check if it's a Time Machine destination
+    if [[ "$destination" == */Time\ Machine* ]] || tmutil &>/dev/null; then
+        echo "Using Time Machine for backup..."
+        if check_tool "tmutil" && [[ -d "$destination" ]]; then
+            tmutil startbackup -d "$destination" 2>/dev/null || \
+            tmutil backup "$source" 2>/dev/null || \
+            print_status "$YELLOW" "Time Machine backup initiated (may require manual confirmation)"
+        fi
+    else
+        # Use rsync for regular backup
+        if check_tool "rsync"; then
+            echo "Starting rsync backup: $source -> $destination"
+            rsync -avh --progress --delete "$source/" "$destination/" 2>&1
+            print_status "$GREEN" "Backup completed successfully"
+        else
+            print_status "$RED" "rsync not available. Cannot perform backup."
+            return 1
+        fi
+    fi
+    
+    # Update config with last run time
+    local timestamp=$(date -Iseconds)
+    local temp_config=$(mktemp)
+    
+    jq --arg name "$name" --arg src "$source" --arg dst "$destination" --arg time "$timestamp" \
+        '.backups |= map(if .name == $name then .last_run = $time else . end) | 
+         if (.backups | map(select(.name == $name)) | length) == 0 then
+           .backups += [{"name": $name, "source": $src, "destination": $dst, "last_run": $time}]
+         else . end' \
+        "$CONFIG_FILE" > "$temp_config" && mv "$temp_config" "$CONFIG_FILE"
+    
+    print_status "$GREEN" "Backup '$name' created/updated successfully"
+}
+
+# Subcommand: status - Check backup status
+cmd_status() {
+    echo -e "${BLUE}=== Backup Manager - Status ===${NC}"
+    echo ""
+    
+    # Time Machine status
+    if check_tool "tmutil"; then
+        echo -e "${GREEN}Time Machine Status:${NC}"
+        tmutil status 2>/dev/null | grep -E "(BackupPhase|Percent|ChangingFiles|BackupIsFrozen)" | head -5 || \
+            echo "  Time Machine: No active backup"
+        echo ""
+        
+        # Last Time Machine backup
+        local last_tm=$(tmutil latestbackup 2>/dev/null)
+        if [[ -n "$last_tm" ]]; then
+            echo "  Last Time Machine backup: $last_tm"
+        fi
+        echo ""
+    fi
+    
+    # Disk space
+    echo -e "${GREEN}Disk Space:${NC}"
+    if check_tool "df"; then
+        df -h "$HOME" 2>/dev/null | tail -1 | awk '{print "  Available: " $4 " on " $6}'
+    fi
+    echo ""
+    
+    # Configured backups status
+    echo -e "${GREEN}Configured Backup Status:${NC}"
+    if [[ -f "$CONFIG_FILE" ]]; then
+        # Simple list of backups with last run time
+        jq -r '.backups[] | "  \(.name): \(if .last_run then "Last run: " + .last_run else "Never run" end)"' "$CONFIG_FILE" 2>/dev/null || echo "  Error reading status"
+    else
+        echo "  No backups configured"
+    fi
+    echo ""
+}
+
+# Subcommand: restore - Restore from backup
+cmd_restore() {
+    local source="$1"
+    local destination="$2"
+    
+    if [[ -z "$source" || -z "$destination" ]]; then
+        echo "Usage: backup-manager restore <source> <destination>"
+        echo "  Restores backup from source to destination"
+        echo ""
+        echo "Examples:"
+        echo "  backup-manager restore /Volumes/Backup/home /Users/pp"
+        return 1
+    fi
+    
+    if [[ ! -d "$source" ]]; then
+        print_status "$RED" "Error: Source directory does not exist: $source"
+        return 1
+    fi
+    
+    echo -e "${YELLOW}Warning: This will overwrite files in the destination.${NC}"
+    read -p "Continue? (y/N) " -n 1 -r
+    echo
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        print_status "$YELLOW" "Restore cancelled"
+        return 0
+    fi
+    
+    # Create destination if needed
+    mkdir -p "$destination"
+    
+    if check_tool "rsync"; then
+        echo "Restoring: $source -> $destination"
+        rsync -avh --progress "$source/" "$destination/"
+        print_status "$GREEN" "Restore completed successfully"
+    else
+        print_status "$RED" "rsync not available. Cannot restore."
+        return 1
+    fi
+}
+
+# Subcommand: schedule - Schedule recurring backups
+cmd_schedule() {
+    local action="$1"
+    local name="$2"
+    local schedule="$3"  # cron expression
+    
+    case "$action" in
+        list)
+            echo -e "${BLUE}=== Scheduled Backups ===${NC}"
+            if [[ -f "$CONFIG_FILE" ]]; then
+                local count=$(jq '.schedules | length' "$CONFIG_FILE" 2>/dev/null || echo "0")
+                if [[ "$count" -gt 0 ]]; then
+                    jq -r '.schedules[] | "  \(.name): \(.cron) -> \(.backup_name)"' "$CONFIG_FILE" 2>/dev/null
+                else
+                    echo "  No scheduled backups"
+                fi
+            fi
+            ;;
+        add)
+            if [[ -z "$name" || -z "$schedule" ]]; then
+                echo "Usage: backup-manager schedule add <name> <cron>"
+                echo "  Add a scheduled backup"
+                echo ""
+                echo "Examples:"
+                echo "  backup-manager schedule add daily-home '0 2 * * *'  # 2 AM daily"
+                echo "  backup-manager schedule add weekly-docs '0 3 * * 0'  # 3 AM Sundays"
+                return 1
+            fi
+            
+            init_config
+            
+            # Validate cron expression (basic check)
+            if ! echo "$schedule" | grep -qE '^[0-9*,\/-]+\s+[0-9*,\/-]+\s+[0-9*,\/-]+\s+[0-9*,\/-]+\s+[0-9*,\/-]+$'; then
+                print_status "$RED" "Invalid cron expression: $schedule"
+                return 1
+            fi
+            
+            # Find backup by name
+            local backup_exists=$(jq --arg n "$name" '.backups | map(select(.name == $n)) | length' "$CONFIG_FILE" 2>/dev/null)
+            if [[ "$backup_exists" -eq 0 ]]; then
+                print_status "$RED" "No backup found with name: $name"
+                print_status "$YELLOW" "Create a backup first with: backup-manager create <name> <source> <destination>"
+                return 1
+            fi
+            
+            # Add schedule
+            local temp_config=$(mktemp)
+            jq --arg name "$name" --arg cron "$schedule" \
+                '.schedules += [{"name": "schedule-\(.schedules | length + 1)", "backup_name": $name, "cron": $cron}]' \
+                "$CONFIG_FILE" > "$temp_config" && mv "$temp_config" "$CONFIG_FILE"
+            
+            print_status "$GREEN" "Scheduled backup '$name' with cron: $schedule"
+            echo ""
+            echo "To actually create the cron job, run:"
+            echo "  (crontab -l 2>/dev/null || true; echo '$schedule $SCRIPT_DIR/backup-manager run $name') | crontab -"
+            ;;
+        remove)
+            if [[ -z "$name" ]]; then
+                echo "Usage: backup-manager schedule remove <name>"
+                return 1
+            fi
+            
+            local temp_config=$(mktemp)
+            jq --arg name "$name" \
+                '.schedules = [.schedules[] | select(.backup_name != $name)]' \
+                "$CONFIG_FILE" > "$temp_config" && mv "$temp_config" "$CONFIG_FILE"
+            
+            print_status "$GREEN" "Removed schedule for backup: $name"
+            ;;
+        run)
+            # Internal: run a specific backup by name
+            if [[ -n "$name" ]]; then
+                local src=$(jq -r --arg n "$name" '.backups[] | select(.name == $n) | .source' "$CONFIG_FILE" 2>/dev/null)
+                local dst=$(jq -r --arg n "$name" '.backups[] | select(.name == $n) | .destination' "$CONFIG_FILE" 2>/dev/null)
+                
+                if [[ -n "$src" && "$src" != "null" && -n "$dst" && "$dst" != "null" ]]; then
+                    echo "Running scheduled backup: $name"
+                    rsync -avh --delete "$src/" "$dst/" 2>&1
+                else
+                    echo "Backup not found: $name"
+                    exit 1
+                fi
+            fi
+            ;;
+        *)
+            echo "Usage: backup-manager schedule <action> [args]"
+            echo ""
+            echo "Actions:"
+            echo "  list              - List scheduled backups"
+            echo "  add <name> <cron> - Add a schedule"
+            echo "  remove <name>    - Remove a schedule"
+            echo ""
+            echo "Examples:"
+            echo "  backup-manager schedule list"
+            echo "  backup-manager schedule add my-backup '0 2 * * *'"
+            echo "  backup-manager schedule remove my-backup"
+            ;;
+    esac
+}
+
+# Cloud backup via rclone
+cmd_cloud() {
+    local action="$1"
+    local remote="$2"
+    local path="$3"
+    
+    case "$action" in
+        status)
+            if ! check_tool "rclone"; then
+                print_status "$RED" "rclone not installed. Install with: brew install rclone"
+                return 1
+            fi
+            echo -e "${BLUE}=== Cloud Status ===${NC}"
+            rclone listremotes 2>/dev/null || echo "  No remotes configured"
+            ;;
+        sync)
+            if ! check_tool "rclone"; then
+                print_status "$RED" "rclone not installed"
+                return 1
+            fi
+            if [[ -z "$remote" || -z "$path" ]]; then
+                echo "Usage: backup-manager cloud sync <remote> <path>"
+                return 1
+            fi
+            echo "Syncing to cloud: $path -> $remote:$path"
+            rclone sync "$path" "$remote:$path" -v
+            ;;
+        *)
+            echo "Usage: backup-manager cloud <action> [args]"
+            echo ""
+            echo "Actions:"
+            echo "  status              - Show cloud status"
+            echo "  sync <remote> <path> - Sync to cloud"
+            ;;
+    esac
+}
+
+# Show help
+show_help() {
+    echo -e "${BLUE}Backup Manager${NC} - OpenClaw Backup Management Skill"
+    echo ""
+    echo "Usage: backup-manager <command> [options]"
+    echo ""
+    echo "Commands:"
+    echo "  list              - List all backups and snapshots"
+    echo "  create <name> <src> <dst>  - Create a new backup"
+    echo "  status            - Show backup status and health"
+    echo "  restore <src> <dst> - Restore from backup"
+    echo "  schedule <action> - Manage scheduled backups (list/add/remove)"
+    echo "  cloud <action>    - Cloud operations (status/sync)"
+    echo ""
+    echo "Examples:"
+    echo "  backup-manager list"
+    echo "  backup-manager create home /Users/pp /Volumes/Backup/home"
+    echo "  backup-manager status"
+    echo "  backup-manager restore /Volumes/Backup/home /Users/pp"
+    echo "  backup-manager schedule add daily '0 2 * * *'"
+    echo ""
+    echo "Config: $CONFIG_FILE"
+}
+
+# Main entry point
+main() {
+    init_config
+    
+    local command="${1:-}"
+    shift 2>/dev/null || true
+    
+    case "$command" in
+        list)
+            cmd_list "$@"
+            ;;
+        create)
+            cmd_create "$@"
+            ;;
+        status)
+            cmd_status "$@"
+            ;;
+        restore)
+            cmd_restore "$@"
+            ;;
+        schedule)
+            cmd_schedule "$@"
+            ;;
+        cloud)
+            cmd_cloud "$@"
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            if [[ -n "$command" ]]; then
+                print_status "$RED" "Unknown command: $command"
+            fi
+            show_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
